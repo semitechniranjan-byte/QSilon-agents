@@ -1,4 +1,5 @@
 import re
+import asyncio
 import logging
 from datetime import datetime
 from typing import Optional
@@ -39,28 +40,45 @@ class DatabaseService:
         self.voice_profiles = self.db["voice_profiles"]
         self.app_settings = self.db["app_settings"]
         self.ready = False
+        self._indexes_ready = False
 
     async def initialize(self) -> bool:
+        """Confirm the cluster answers, and on the first call create the indexes.
+
+        Every call placed runs this, because CallHandler.initialize() does. Creating the
+        indexes is idempotent but not free: fourteen round trips to a cluster an ocean
+        away cost about twelve seconds, which every caller spent listening to the phone
+        ring before the agent could say a word - and a browser caller, with no ring to
+        hide it, spent staring at a silent page. They only need creating once per
+        process, so after that this is a single ping.
+        """
         try:
             await self.client.admin.command("ping")
-            await self.sessions.create_index("session_id", unique=True)
-            # Every session list sorts by created_at and most filter by status. Without
-            # these the paginated list scans the whole collection on each page.
-            await self.sessions.create_index([("created_at", -1)])
-            await self.sessions.create_index([("status", 1), ("created_at", -1)])
-            await self.conversations.create_index([("session_id", 1), ("timestamp", 1)])
-            await self.executions.create_index("created_at")
-            await self.queuecalls.create_index("status")
-            await self.runqueuecalls.create_index("status")
-            await self.templates.create_index("name")
-            await self.agent_rooms.create_index("room_name")
-            # Every dial checks this list, so the lookup has to be an index hit.
-            await self.suppressions.create_index("phone_number", unique=True)
-            await self.agents.create_index([("name", 1), ("room_name", 1)])
-            await self.datasheets.create_index("created_at")
-            await self.campaigns.create_index("created_at")
+            if not self._indexes_ready:
+                # Together rather than one after another: they are independent, and
+                # serially they are the slowest thing in starting a call.
+                await asyncio.gather(
+                    self.sessions.create_index("session_id", unique=True),
+                    # Every session list sorts by created_at and most filter by status.
+                    # Without these the paginated list scans the whole collection on
+                    # each page.
+                    self.sessions.create_index([("created_at", -1)]),
+                    self.sessions.create_index([("status", 1), ("created_at", -1)]),
+                    self.conversations.create_index([("session_id", 1), ("timestamp", 1)]),
+                    self.executions.create_index("created_at"),
+                    self.queuecalls.create_index("status"),
+                    self.runqueuecalls.create_index("status"),
+                    self.templates.create_index("name"),
+                    self.agent_rooms.create_index("room_name"),
+                    # Every dial checks this list, so the lookup has to be an index hit.
+                    self.suppressions.create_index("phone_number", unique=True),
+                    self.agents.create_index([("name", 1), ("room_name", 1)]),
+                    self.datasheets.create_index("created_at"),
+                    self.campaigns.create_index("created_at"),
+                )
+                self._indexes_ready = True
+                logger.info("MongoDB initialized for minimal voice clone")
             self.ready = True
-            logger.info("MongoDB initialized for minimal voice clone")
             return True
         except Exception as exc:
             logger.warning("MongoDB unavailable, continuing without persistence: %s", exc)

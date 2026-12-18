@@ -312,16 +312,22 @@ class CallHandler:
         start_greeting: bool = True,
         persist_session: bool = True,
     ) -> bool:
-        self.initialized = await self.db.initialize()
+        # Together, not one after another. None of the three depends on another, and the
+        # database sits far enough away that doing them in turn added most of a second to
+        # the start of every call - time a caller spends listening to the phone ring, and
+        # a browser caller spends looking at a silent page.
+        db_ready, tts_err, stt_err = await asyncio.gather(
+            self.db.initialize(),
+            self.tts.initialize(),
+            self.stt.initialize(),
+            return_exceptions=True,
+        )
+        self.initialized = db_ready if isinstance(db_ready, bool) else False
+        if isinstance(tts_err, Exception):
+            logger.warning("Cartesia TTS not ready: %s", tts_err)
+        if isinstance(stt_err, Exception):
+            logger.warning("Azure STT not ready: %s", stt_err)
         self.llm.set_db_service(self.db, session_id)
-        try:
-            await self.tts.initialize()
-        except Exception as exc:
-            logger.warning("Cartesia TTS not ready: %s", exc)
-        try:
-            await self.stt.initialize()
-        except Exception as exc:
-            logger.warning("Azure STT not ready: %s", exc)
 
         if session_id:
             self.session_id = session_id
@@ -503,7 +509,7 @@ class CallHandler:
 
     def _stream_audio_encoding(self) -> tuple[str, int]:
         """(Cartesia output encoding, sample rate) for the currently attached stream provider."""
-        if self.stream_provider == "vobiz":
+        if self.stream_provider in ("vobiz", "browser"):
             return "pcm_s16le", self.stream_sample_rate
         if self.stream_provider in ("exotel", "plivo"):
             return "pcm_s16le", 8000
@@ -563,7 +569,11 @@ class CallHandler:
             return
         payload = base64.b64encode(frame).decode("ascii")
         try:
-            if self.stream_provider == "vobiz":
+            if self.stream_provider == "browser":
+                # Nothing to route to: one socket is one listener. Raw PCM at the rate the
+                # page opened with, which it plays straight into an AudioContext.
+                await self.ws.send_json({"event": "playAudio", "payload": payload})
+            elif self.stream_provider == "vobiz":
                 # Vobiz routes outbound audio by streamId and keys messages on "event".
                 # Sending "type", or omitting streamId, is accepted silently and never
                 # played - the caller just hears nothing.
@@ -626,7 +636,10 @@ class CallHandler:
         if not self.ws or not self.stream_sid:
             return
         try:
-            if self.stream_provider == "vobiz":
+            if self.stream_provider == "browser":
+                # The page holds a queue of scheduled audio; this empties it.
+                await self.ws.send_json({"event": "clear"})
+            elif self.stream_provider == "vobiz":
                 # Barge-in: drop buffered-but-unplayed audio.
                 await self.ws.send_json({"event": "clearAudio", "streamId": self.stream_sid})
             elif self.stream_provider == "plivo":
@@ -652,7 +665,11 @@ class CallHandler:
                 )
             return
         try:
-            linear16_chunk = raw_chunk if self.stream_provider in ("exotel", "plivo", "vobiz") else mulaw_to_linear16(raw_chunk)
+            linear16_chunk = (
+                raw_chunk
+                if self.stream_provider in ("exotel", "plivo", "vobiz", "browser")
+                else mulaw_to_linear16(raw_chunk)
+            )
             level = rms(linear16_chunk)
         except Exception as exc:
             logger.warning("AUDIO-IN [%s] decode failed: %s", self.session_id, exc)
@@ -808,7 +825,11 @@ class CallHandler:
             )
             return
         try:
-            stt_encoding = "linear16" if self.stream_provider in ("exotel", "plivo", "vobiz") else "mulaw"
+            stt_encoding = (
+                "linear16"
+                if self.stream_provider in ("exotel", "plivo", "vobiz", "browser")
+                else "mulaw"
+            )
             logger.warning(
                 "STT [%s] sending %s bytes (%s)", self.session_id, len(audio_bytes), stt_encoding
             )
@@ -952,6 +973,16 @@ class CallHandler:
             direction="outbound",
             telephony_provider=provider,
         )
+
+        # A browser is not a phone: there is nothing to dial, and the page opens the audio
+        # socket itself. Everything before this line - the session, the prompt, the
+        # placeholders, the greeting - is set up exactly as a real call's, so what a demo
+        # shows is the production conversation rather than a separate code path.
+        if provider == "browser":
+            await self.initialize(
+                self.session_id, greeting_text or self.greeting_text, start_greeting=False
+            )
+            return {"session_id": self.session_id, "mode": "browser"}
 
         if provider == "exotel":
             if self._should_use_offline_mode_exotel():
