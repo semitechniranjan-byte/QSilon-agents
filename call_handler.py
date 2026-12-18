@@ -471,10 +471,18 @@ class CallHandler:
         # be built the moment it was first wanted, so its TLS handshake landed inside the
         # turn it was meant to rescue - 963ms on the first hedge of a call against 467ms on
         # the next. Building it now costs nothing if it is never used.
-        asyncio.create_task(self.llm.warm_up())
+        # Opening the connection, then showing the provider this call's system prompt.
+        # The second is the one that matters: with the socket already open the first
+        # completion still cost 2670ms against ~640ms for the rest, because the prompt
+        # itself was new. Both are paid while the greeting plays.
+        async def _ready(client) -> None:
+            await client.warm_up()
+            await client.prime(self.format_values)
+
+        asyncio.create_task(_ready(self.llm))
         backup = self._backup_llm()
         if backup is not None:
-            asyncio.create_task(backup.warm_up())
+            asyncio.create_task(_ready(backup))
 
         if settings.STT_STREAMING:
             # Per call, so it carries this stream's negotiated sample rate.
