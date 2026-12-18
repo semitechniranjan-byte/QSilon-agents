@@ -24,9 +24,13 @@ function prettyKey(key: string): string {
 
 function languagesOf(template: Template | null | undefined, useCase: string) {
   const languages = template?.use_cases?.[useCase]?.languages ?? {};
+  // No cast here. The first version asserted a `system_prompt` field onto cfg, which
+  // silenced the type checker about the one thing it could have caught: the field is
+  // called `prompt`, so every language read as empty and Hindi showed "no prompt yet"
+  // with a full prompt sitting in Templates.
   return Object.entries(languages).map(([key, cfg]) => ({
     key,
-    ready: Boolean((cfg as { system_prompt?: string })?.system_prompt),
+    ready: (cfg?.prompt ?? "").trim().length > 0,
   }));
 }
 
