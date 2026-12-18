@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Talk to Roshini</title>
+<style>
+  :root { --navy:#0e2a38; --teal:#17968f; --ink:#0f172a; --muted:#64748b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink);
+         background:#f1f5f9; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; }
+  .card { width:100%; max-width:430px; background:#fff; border:1px solid #e2e8f0; border-radius:14px;
+          box-shadow:0 10px 30px rgba(15,23,42,.08); overflow:hidden; }
+  header { background:var(--navy); color:#fff; padding:18px 22px; }
+  header h1 { margin:0; font-size:17px; font-weight:600; }
+  header p { margin:4px 0 0; font-size:12.5px; color:#94a3b8; }
+  .body { padding:22px; }
+  label { display:block; font-size:12px; font-weight:600; color:var(--muted);
+          text-transform:uppercase; letter-spacing:.04em; margin-bottom:6px; }
+  input[type=text] { width:100%; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px;
+                     font:inherit; margin-bottom:16px; }
+  input[type=text]:focus { outline:2px solid var(--teal); outline-offset:-1px; border-color:var(--teal); }
+  button { width:100%; padding:13px; border:0; border-radius:9px; font:inherit; font-weight:600;
+           color:#fff; background:var(--teal); cursor:pointer; }
+  button:disabled { background:#cbd5e1; cursor:default; }
+  button.stop { background:#dc2626; }
+  .check { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--muted); margin:-6px 0 16px; }
+  .check input { margin:0; }
+  .state { display:flex; align-items:center; gap:9px; margin-top:18px; font-size:13.5px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#cbd5e1; flex:none; }
+  .dot.live { background:#16a34a; animation:pulse 1.4s ease-in-out infinite; }
+  .dot.wait { background:#f59e0b; }
+  .dot.bad  { background:#dc2626; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+  .meter { height:4px; background:#e2e8f0; border-radius:2px; margin-top:14px; overflow:hidden; }
+  .meter i { display:block; height:100%; width:0; background:var(--teal); transition:width .08s linear; }
+  .note { margin-top:16px; padding-top:14px; border-top:1px solid #e2e8f0;
+          font-size:12.5px; color:var(--muted); }
+  code { background:#f1f5f9; padding:1px 5px; border-radius:4px; font-size:11.5px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <header>
+    <h1>Talk to Roshini</h1>
+    <p>Your microphone, the same agent that handles calls</p>
+  </header>
+  <div class="body">
+    <label for="name">Your name</label>
+    <input id="name" type="text" placeholder="Rahul Sharma" autocomplete="off" />
+
+    <div class="check">
+      <input id="ns" type="checkbox" />
+      <label for="ns" style="text-transform:none;letter-spacing:0;font-weight:400;margin:0;font-size:13px;">
+        Let the browser clean up background noise
+      </label>
+    </div>
+
+    <button id="go">Start the call</button>
+
+    <div class="state"><span class="dot" id="dot"></span><span id="status">Ready when you are</span></div>
+    <div class="meter"><i id="level"></i></div>
+
+    <div class="note">
+      Use headphones. On speakers the agent hears itself and keeps interrupting.
+      Leave the noise box unticked to hear how the agent itself copes with a noisy room.
+    </div>
+  </div>
+</div>
+
+<script>
+const RATE = 16000;
+const ui = {
+  go: document.getElementById("go"),
+  name: document.getElementById("name"),
+  ns: document.getElementById("ns"),
+  dot: document.getElementById("dot"),
+  status: document.getElementById("status"),
+  level: document.getElementById("level"),
+};
+
+let ws = null, mic = null, ctx = null, node = null, src = null;
+let playAt = 0, playing = [], running = false;
+
+function say(text, kind) {
+  ui.status.textContent = text;
+  ui.dot.className = "dot" + (kind ? " " + kind : "");
+}
+
+// The page is opened from a signed link; the token on it is what lets the socket in.
+function socketUrl() {
+  const here = new URL(location.href);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const out = new URL(proto + "//" + location.host + "/browser-stream");
+  for (const key of ["t", "key", "use_case", "language"]) {
+    const value = here.searchParams.get(key);
+    if (value) out.searchParams.set(key, value);
+  }
+  return out.toString();
+}
+
+// Capture runs in an AudioWorklet rather than a ScriptProcessor: the deprecated node
+// runs on the main thread, so a repaint or a GC pause shows up as a gap in the audio
+// the agent hears, which reads as the caller trailing off.
+const WORKLET = `
+class Tap extends AudioWorkletProcessor {
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (channel) this.port.postMessage(new Float32Array(channel));
+    return true;
+  }
+}
+registerProcessor("tap", Tap);
+`;
+
+function toPcm16(samples) {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return out;
+}
+
+function toBase64(bytes) {
+  let binary = "";
+  const view = new Uint8Array(bytes);
+  // In chunks: one spread of a long buffer overflows the argument list.
+  for (let i = 0; i < view.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, view.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function fromBase64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
+
+function enqueue(pcm) {
+  if (!ctx) return;
+  const buffer = ctx.createBuffer(1, pcm.length, RATE);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  // A small floor ahead of `currentTime`: scheduling at exactly now makes the first
+  // frames of each chunk land late and click.
+  const start = Math.max(ctx.currentTime + 0.02, playAt);
+  source.start(start);
+  playAt = start + buffer.duration;
+  playing.push(source);
+  source.onended = () => { playing = playing.filter((s) => s !== source); };
+}
+
+function dropQueue() {
+  for (const source of playing) { try { source.stop(); } catch (e) {} }
+  playing = [];
+  playAt = 0;
+}
+
+async function start() {
+  ui.go.disabled = true;
+  say("Connecting…", "wait");
+
+  // One context at 16 kHz for both directions. Asking for the rate here lets the browser
+  // resample the 48 kHz hardware itself, which is cheaper and cleaner than doing it in JS.
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: RATE });
+  const ready = Promise.all([
+    ctx.resume(),
+    ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }))),
+    // Started here rather than awaited first: building the agent takes a couple of
+    // seconds, and the permission prompt is the one moment of the call where the caller
+    // expects to wait. Doing them in turn spent both waits end to end.
+    navigator.mediaDevices.getUserMedia({
+      audio: {
+        // Echo cancellation stays on whatever the noise box says: without it the agent
+        // hears its own voice through the speakers and interrupts itself.
+        echoCancellation: true,
+        noiseSuppression: ui.ns.checked,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    }).then((stream) => { mic = stream; }),
+  ]);
+
+  ws = new WebSocket(socketUrl());
+  ws.onopen = () => {
+    ws.send(JSON.stringify({
+      event: "start",
+      format_values: { CUSTOMER_NAME: ui.name.value.trim() || "Customer" },
+    }));
+  };
+  ws.onmessage = (message) => {
+    let data;
+    try { data = JSON.parse(message.data); } catch (e) { return; }
+    if (data.event === "started") {
+      running = true;
+      say("Connected — say hello", "live");
+      ui.go.disabled = false;
+      ui.go.textContent = "End the call";
+      ui.go.className = "stop";
+    } else if (data.event === "playAudio" && data.payload) {
+      enqueue(fromBase64(data.payload));
+    } else if (data.event === "clear") {
+      dropQueue();
+    } else if (data.event === "error") {
+      say(data.detail || "The agent could not start", "bad");
+    }
+  };
+  ws.onerror = () => say("Connection failed", "bad");
+  ws.onclose = () => { if (running) stop(); };
+
+  try {
+    await ready;
+  } catch (err) {
+    say("No microphone: " + err.message, "bad");
+    stop();
+    return;
+  }
+  if (!running && (!ws || ws.readyState > WebSocket.OPEN)) return;
+
+  src = ctx.createMediaStreamSource(mic);
+  node = new AudioWorkletNode(ctx, "tap");
+  node.port.onmessage = (event) => {
+    const samples = event.data;
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const value = Math.abs(samples[i]);
+      if (value > peak) peak = value;
+    }
+    ui.level.style.width = Math.min(100, peak * 160) + "%";
+    if (ws && ws.readyState === WebSocket.OPEN && running) {
+      ws.send(JSON.stringify({ event: "media", payload: toBase64(toPcm16(samples).buffer) }));
+    }
+  };
+  src.connect(node);
+  // Not connected to the destination: routing the microphone to the speakers would play
+  // the caller back to themselves.
+}
+
+function stop() {
+  running = false;
+  dropQueue();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ event: "stop" })); } catch (e) {}
+  }
+  if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+  if (node) { try { node.port.onmessage = null; node.disconnect(); } catch (e) {} node = null; }
+  if (src) { try { src.disconnect(); } catch (e) {} src = null; }
+  if (mic) { mic.getTracks().forEach((track) => track.stop()); mic = null; }
+  if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+  ui.level.style.width = "0";
+  ui.go.disabled = false;
+  ui.go.textContent = "Start the call";
+  ui.go.className = "";
+  say("Call ended");
+}
+
+ui.go.addEventListener("click", () => (running ? stop() : start()));
+window.addEventListener("beforeunload", () => { if (running) stop(); });
+</script>
+</body>
+</html>

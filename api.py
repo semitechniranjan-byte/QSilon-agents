@@ -7,6 +7,7 @@ import os
 import csv
 import io as _io
 import re
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 from bson import ObjectId
@@ -3722,6 +3723,214 @@ _INDEX_HTML = os.path.join(FRONTEND_DIST, "index.html")
 # to a page sends "Accept: text/html", while the UI's own fetch() calls do not. Anything
 # asking for HTML on a known page route gets the SPA shell; everything else falls through
 # to the API exactly as before.
+# ---------------------------------------------------------------------------
+# Browser calls
+#
+# A page is given a microphone and the same conversation a phone gets. The point is
+# a demo that costs nothing and can be handed to someone on another machine: no
+# carrier, no number, no per-minute charge, and background noise and barge-in behave
+# as they do on a call because nothing below the transport changes.
+# ---------------------------------------------------------------------------
+
+BROWSER_DEMO_SCOPE = "browser-demo"
+# 16 kHz, not the phone's 8 kHz. A browser has no codec to respect, and Deepgram reads
+# the wider band more reliably - so a demo should not be handicapped to sound like a
+# call it is not.
+BROWSER_SAMPLE_RATE = 16000
+
+
+class BrowserDemoRequest(BaseModel):
+    use_case: Optional[str] = None
+    language: Optional[str] = None
+    hours: int = 12
+
+
+@app.post("/browser-demo/link", dependencies=[Depends(require_api_key)])
+async def create_browser_demo_link(payload: BrowserDemoRequest) -> dict:
+    """A signed link somebody else can open, without an API key of their own."""
+    ttl = max(1, min(int(payload.hours or 12), 72)) * 3600
+    token = recording_links.sign(BROWSER_DEMO_SCOPE, ttl)
+    base = _public_base_url() or ""
+    query = f"?t={token}"
+    if payload.use_case:
+        query += f"&use_case={payload.use_case}"
+    if payload.language:
+        query += f"&language={payload.language}"
+    return {
+        "url": (base + "/demo" + query) if base else ("/demo" + query),
+        "token": token,
+        "expires_in_hours": ttl // 3600,
+    }
+
+
+@app.get("/demo", include_in_schema=False)
+async def serve_browser_demo() -> Any:
+    from fastapi.responses import FileResponse
+
+    page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo.html")
+    if not os.path.isfile(page):
+        raise HTTPException(status_code=404, detail="demo page not installed")
+    return FileResponse(page, media_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def _build_browser_call(
+    use_case: Optional[str], language: Optional[str], format_values: Dict[str, Any]
+) -> tuple[Any, str]:
+    """A CallHandler set up exactly as /calls/outbound sets one up, minus the dialling."""
+    marks: list = []
+    _t0 = time.monotonic()
+
+    def mark(label: str) -> None:
+        marks.append(f"{label} {int((time.monotonic() - _t0) * 1000)}ms")
+
+    # All three are reads of different collections, and the database is far enough away
+    # that asking in turn cost about a second before the agent could even be built.
+    app_settings, templates, profiles = await asyncio.gather(
+        handler.db.get_app_settings(),
+        handler.db.list_templates(),
+        _voice_profiles_by_id(),
+    )
+    mark("reads")
+    system_prompt = None
+    greeting_text = None
+    dynamic_fields: Dict[str, Any] = {}
+    resolved: Dict[str, Any] = {}
+
+    template = templates[0] if templates else None
+    if not template:
+        raise RuntimeError("no prompt template configured")
+
+    resolved = resolve_template_config(
+        template, format_values, language=language, use_case=use_case,
+        profiles=profiles,
+    )
+    mark("resolve")
+    system_prompt = resolved["system_prompt"]
+    greeting_text = resolved["greeting_text"]
+    dynamic_fields = template.get("dynamic_fields") or {}
+    format_values = apply_format_value_transforms(template, format_values)
+    if not system_prompt:
+        raise RuntimeError(
+            f"'{resolved['language']}' has no prompt for use case '{resolved['use_case']}'"
+        )
+
+    call = CallHandler(db=handler.db)
+    try:
+        call.greeting_delay_seconds = float(app_settings.get("greeting_delay_seconds") or 0)
+    except (TypeError, ValueError):
+        call.greeting_delay_seconds = 0.0
+    call.llm.set_provider(app_settings.get("llm_provider"))
+    call.llm.set_model(app_settings.get("llm_model"))
+    call.tts.set_voice(resolved["tts_voice_id"], resolved["tts_model_id"], resolved["tts_language"])
+    call.stt.set_language(resolved["stt_language"])
+    call.analysis_prompt = resolved.get("analysis_prompt") or None
+
+    result = await call.handle_outbound_call(
+        "browser",
+        None,
+        system_prompt=system_prompt,
+        format_values=format_values,
+        dynamic_fields=dynamic_fields,
+        greeting_text=greeting_text,
+        provider="browser",
+    )
+    mark("session")
+    session_id = result.get("session_id") or ""
+    if not session_id:
+        raise RuntimeError("session was not created")
+    await call_registry.register_call(session_id, call)
+    await handler.db.mark_session_state(
+        session_id, "active", source="browser_demo",
+        use_case=resolved.get("use_case"), language=resolved.get("language"),
+    )
+    mark("registered")
+    # Printed because a browser caller hears nothing until this finishes, with no ring to
+    # cover it: when a demo feels slow this says which step to go and look at.
+    logger.warning("BROWSER-DEMO [%s] setup: %s", session_id, " | ".join(marks))
+    return call, session_id
+
+
+@app.websocket("/browser-stream")
+async def browser_stream_websocket(websocket: WebSocket) -> None:
+    """Microphone in, Roshini out, over one socket.
+
+    The page sends `start` with the caller's name, then raw PCM16 frames; it receives
+    `playAudio` frames and a `clear` when the agent is interrupted.
+    """
+    await websocket.accept()
+    token = websocket.query_params.get("t") or ""
+    api_key = websocket.query_params.get("key") or ""
+    if _role_for_token(api_key) is None and not recording_links.verify(BROWSER_DEMO_SCOPE, token):
+        await websocket.close(code=4401)
+        return
+
+    call: Any = None
+    session_id = ""
+    try:
+        while True:
+            message = await websocket.receive_json()
+            event = message.get("event") or message.get("type")
+            if event == "start" and call is None:
+                values = message.get("format_values") or {}
+                if not isinstance(values, dict):
+                    values = {}
+                try:
+                    call, session_id = await _build_browser_call(
+                        message.get("use_case") or websocket.query_params.get("use_case"),
+                        message.get("language") or websocket.query_params.get("language"),
+                        {str(k): v for k, v in values.items()},
+                    )
+                except Exception as exc:
+                    logger.exception("Browser demo could not start")
+                    await websocket.send_json({"event": "error", "detail": str(exc)})
+                    break
+                # Before attach_stream, not after: it opens the Deepgram socket with
+                # whatever rate is set at that moment, and a late change leaves STT
+                # listening at one rate while the page speaks at another.
+                call.stream_sample_rate = BROWSER_SAMPLE_RATE
+                await handler.db.update_session(session_id, websocket_connected=True)
+                # A non-empty stream id is what makes the outbound audio path run at all;
+                # for a browser there is no carrier id to use, so the session's own is it.
+                await call.attach_stream(websocket, session_id, provider="browser")
+                await websocket.send_json(
+                    {"event": "started", "session_id": session_id, "sampleRate": BROWSER_SAMPLE_RATE}
+                )
+            elif event == "media" and call is not None:
+                payload_b64 = message.get("payload") or (message.get("media") or {}).get("payload")
+                if payload_b64:
+                    await call.handle_incoming_audio(base64.b64decode(payload_b64))
+            elif event in ("stop", "disconnect"):
+                break
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.exception("Error in browser stream for session %s", session_id)
+    finally:
+        if call is not None:
+            try:
+                await call.detach_stream()
+            except Exception:
+                pass
+            if session_id:
+                # Without this the conversation never gets a transcript summary or a
+                # disposition, so a demo call would not appear the way a real one does.
+                try:
+                    await handler.db.mark_session_state(
+                        session_id, "ended", hangup_source="browser_demo",
+                        call_status="completed",
+                    )
+                    await call.finalize_call(
+                        session_id, status="completed", reason="browser_demo_ended"
+                    )
+                except Exception:
+                    logger.exception("Browser demo finalize failed for %s", session_id)
+                await call_registry.unregister_call(session_id)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
 SPA_ROUTES = {
     "/", "/login", "/sessions", "/calls", "/templates", "/datasheets",
     "/datasheet-templates", "/campaigns", "/agents", "/analytics", "/settings",

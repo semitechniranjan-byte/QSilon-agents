@@ -27,6 +27,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # secrets come from the host's environment variables, never from a baked-in file.
 COPY *.py ./
 
+# Not matched by *.py, and /demo 404s without it.
+COPY demo.html ./
+
 # api.py serves this directory when it exists, so the UI and API share one origin.
 COPY --from=frontend /ui/dist ./frontend/dist
 
