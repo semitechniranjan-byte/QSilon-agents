@@ -281,15 +281,16 @@ export default function BrowserCall() {
     ]);
 
     const base = getApiUrl().replace(/^http/, "ws").replace(/\/$/, "");
-    const url = new URL(base + "/browser-stream");
-    url.searchParams.set("key", getApiKey());
-    const ws = new WebSocket(url.toString());
+    const ws = new WebSocket(base + "/browser-stream");
     live.current.ws = ws;
 
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
           event: "start",
+          // In the message, never on the URL: the server's access log prints every query
+          // string it is sent, so a key put there is a key written to disk in clear.
+          key: getApiKey(),
           use_case: effectiveUseCase,
           language: effectiveLanguage,
           format_values: Object.fromEntries(

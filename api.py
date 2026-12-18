@@ -3854,30 +3854,46 @@ async def _build_browser_call(
 async def browser_stream_websocket(websocket: WebSocket) -> None:
     """Microphone in, Roshini out, over one socket.
 
-    The page sends `start` with the caller's name, then raw PCM16 frames; it receives
-    `playAudio` frames and a `clear` when the agent is interrupted.
+    The page sends `start` carrying its credential and the caller's name, then raw PCM16
+    frames; it receives `playAudio` frames and a `clear` when the agent is interrupted.
+
+    The credential travels in that first message rather than on the query string. A
+    browser cannot put a header on a WebSocket, so the key went in the URL at first - and
+    the server's own access log printed it in full on every connection, which is exactly
+    how a key stops being secret. Anything in a URL ends up in logs, proxies and browser
+    history; the body of a message does not.
     """
     await websocket.accept()
-    token = websocket.query_params.get("t") or ""
-    api_key = websocket.query_params.get("key") or ""
-    if _role_for_token(api_key) is None and not recording_links.verify(BROWSER_DEMO_SCOPE, token):
-        await websocket.close(code=4401)
-        return
 
     call: Any = None
     session_id = ""
+    authorised = False
     try:
         while True:
             message = await websocket.receive_json()
             event = message.get("event") or message.get("type")
+            if not authorised:
+                # Nothing is read from the socket, and no session is created, until the
+                # first message proves who is asking.
+                if event != "start":
+                    await websocket.close(code=4401)
+                    return
+                api_key = str(message.get("key") or "")
+                token = str(message.get("token") or "")
+                if _role_for_token(api_key) is None and not recording_links.verify(
+                    BROWSER_DEMO_SCOPE, token
+                ):
+                    await websocket.close(code=4401)
+                    return
+                authorised = True
             if event == "start" and call is None:
                 values = message.get("format_values") or {}
                 if not isinstance(values, dict):
                     values = {}
                 try:
                     call, session_id = await _build_browser_call(
-                        message.get("use_case") or websocket.query_params.get("use_case"),
-                        message.get("language") or websocket.query_params.get("language"),
+                        message.get("use_case"),
+                        message.get("language"),
                         {str(k): v for k, v in values.items()},
                     )
                 except Exception as exc:

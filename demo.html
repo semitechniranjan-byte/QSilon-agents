@@ -87,16 +87,22 @@ function say(text, kind) {
   ui.dot.className = "dot" + (kind ? " " + kind : "");
 }
 
-// The page is opened from a signed link; the token on it is what lets the socket in.
 function socketUrl() {
-  const here = new URL(location.href);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const out = new URL(proto + "//" + location.host + "/browser-stream");
-  for (const key of ["t", "key", "use_case", "language"]) {
-    const value = here.searchParams.get(key);
-    if (value) out.searchParams.set(key, value);
-  }
-  return out.toString();
+  return proto + "//" + location.host + "/browser-stream";
+}
+
+// The page is opened from a signed link; the token on it is what lets the socket in. It
+// is passed in the first message rather than on the socket's own URL, because the
+// server's access log prints every query string it is sent.
+function credentials() {
+  const here = new URL(location.href);
+  return {
+    token: here.searchParams.get("t") || "",
+    key: here.searchParams.get("key") || "",
+    use_case: here.searchParams.get("use_case") || null,
+    language: here.searchParams.get("language") || null,
+  };
 }
 
 // Capture runs in an AudioWorklet rather than a ScriptProcessor: the deprecated node
@@ -192,6 +198,7 @@ async function start() {
   ws.onopen = () => {
     ws.send(JSON.stringify({
       event: "start",
+      ...credentials(),
       format_values: { CUSTOMER_NAME: ui.name.value.trim() || "Customer" },
     }));
   };
