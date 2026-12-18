@@ -3915,6 +3915,15 @@ async def browser_stream_websocket(websocket: WebSocket) -> None:
                 payload_b64 = message.get("payload") or (message.get("media") or {}).get("payload")
                 if payload_b64:
                     await call.handle_incoming_audio(base64.b64decode(payload_b64))
+                # A phone call ends when the agent hangs up. A browser has no line to
+                # drop, so when the agent signed off the page carried on holding the
+                # microphone open and sending audio into a finished call - still showing
+                # "Connected" while the server logged every frame it threw away.
+                if getattr(call, "should_end_call", False) or getattr(call, "call_ending", False):
+                    # The sign-off audio has already been sent, so the page can play out
+                    # what it holds; it is told to stop listening, not to stop speaking.
+                    await websocket.send_json({"event": "ended"})
+                    break
             elif event in ("stop", "disconnect"):
                 break
     except WebSocketDisconnect:

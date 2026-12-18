@@ -215,6 +215,17 @@ async function start() {
       enqueue(fromBase64(data.payload));
     } else if (data.event === "clear") {
       dropQueue();
+    } else if (data.event === "ended") {
+      // The agent signed off. Stop listening, but let the goodbye it already sent finish.
+      running = false;
+      if (mic) { mic.getTracks().forEach((track) => track.stop()); mic = null; }
+      if (node) { try { node.port.onmessage = null; node.disconnect(); } catch (e) {} node = null; }
+      if (ws) { ws.onclose = null; try { ws.close(); } catch (e) {} ws = null; }
+      ui.level.style.width = "0";
+      ui.go.disabled = false;
+      ui.go.textContent = "Start the call";
+      ui.go.className = "";
+      say("Roshini ended the call");
     } else if (data.event === "error") {
       say(data.detail || "The agent could not start", "bad");
     }

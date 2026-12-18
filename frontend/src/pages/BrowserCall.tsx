@@ -166,9 +166,13 @@ export default function BrowserCall() {
     setAgentSpeaking(false);
   }
 
-  function teardown(next: Phase, message: string) {
+  // `keepAudio` is for the agent's own sign-off: the goodbye has already arrived and is
+  // scheduled, so the call is over for the microphone but not yet for the speaker.
+  function teardown(next: Phase, message: string, keepAudio = false) {
     const l = live.current;
-    dropQueue();
+    const tail = keepAudio && l.ctx ? Math.max(0, l.playAt - l.ctx.currentTime) : 0;
+    const sources = keepAudio ? l.playing.slice() : [];
+    if (!keepAudio) dropQueue();
     if (l.ws && l.ws.readyState === WebSocket.OPEN) {
       try {
         l.ws.send(JSON.stringify({ event: "stop" }));
@@ -200,12 +204,29 @@ export default function BrowserCall() {
       }
     }
     l.mic?.getTracks().forEach((track) => track.stop());
-    if (l.ctx) {
+    const ctx = l.ctx;
+    const closeContext = () => {
+      if (!ctx) return;
       try {
-        void l.ctx.close();
+        void ctx.close();
       } catch {
         /* closed */
       }
+    };
+    if (tail > 0) {
+      // Held open only as long as the goodbye still has to play.
+      window.setTimeout(() => {
+        for (const source of sources) {
+          try {
+            source.stop();
+          } catch {
+            /* finished on its own */
+          }
+        }
+        closeContext();
+      }, tail * 1000 + 250);
+    } else {
+      closeContext();
     }
     live.current = {
       ws: null, ctx: null, mic: null, node: null, src: null, playAt: 0, playing: [],
@@ -318,6 +339,8 @@ export default function BrowserCall() {
         enqueue(fromBase64(data.payload));
       } else if (data.event === "clear") {
         dropQueue();
+      } else if (data.event === "ended") {
+        teardown("ended", "Roshini ended the call", true);
       } else if (data.event === "error") {
         teardown("failed", data.detail || "The agent could not start");
       }
