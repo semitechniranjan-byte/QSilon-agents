@@ -92,14 +92,14 @@ USER_TOKEN = hashlib.sha256(f"{settings.API_KEY}:operator".encode()).hexdigest()
 # can never drift apart.
 ROLE_PAGES = {
     "admin": [
-        "/", "/campaigns", "/sessions", "/calls", "/agents",
+        "/", "/campaigns", "/sessions", "/calls", "/browser-call", "/agents",
         "/analytics", "/reports", "/templates", "/datasheets", "/configuration",
         "/settings",
     ],
     # Conversations is where transcripts and outcomes live, which is the whole point of
     # the product for a collections operator. Config, prompts and agents stay admin-only.
     "user": [
-        "/", "/campaigns", "/sessions", "/calls",
+        "/", "/campaigns", "/sessions", "/calls", "/browser-call",
         "/datasheets", "/reports", "/analytics",
     ],
 }
@@ -3932,7 +3932,7 @@ async def browser_stream_websocket(websocket: WebSocket) -> None:
 
 
 SPA_ROUTES = {
-    "/", "/login", "/sessions", "/calls", "/templates", "/datasheets",
+    "/", "/login", "/sessions", "/calls", "/browser-call", "/templates", "/datasheets",
     "/datasheet-templates", "/campaigns", "/agents", "/analytics", "/settings",
 }
 

@@ -4,13 +4,14 @@ import { useQuery } from "@tanstack/react-query";
 import { getHealth } from "../api/endpoints";
 import { useAuth } from "../context/AuthContext";
 import {
-  IconChart,
-  IconDownload,
   IconCampaign,
+  IconChart,
   IconDashboard,
   IconDatabase,
+  IconDownload,
   IconHeadset,
   IconMessage,
+  IconMic,
   IconPhone,
   IconSettings,
   IconSpeaker,
@@ -28,6 +29,7 @@ const NAV_SECTIONS: { heading: string; items: NavItem[] }[] = [
       { to: "/campaigns", label: "Auto Dialer", Icon: IconCampaign },
       { to: "/sessions", label: "Conversations", Icon: IconMessage },
       { to: "/calls", label: "Test Call", Icon: IconPhone },
+      { to: "/browser-call", label: "Browser Call", Icon: IconMic },
       { to: "/agents", label: "Agents", Icon: IconUsers },
       { to: "/reports", label: "Reports", Icon: IconDownload },
       { to: "/analytics", label: "Analytics", Icon: IconChart },

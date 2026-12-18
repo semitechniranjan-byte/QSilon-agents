@@ -7,6 +7,7 @@ import { Dashboard } from "./pages/Dashboard";
 import { Sessions } from "./pages/Sessions";
 import { SessionDetail } from "./pages/SessionDetail";
 import { Calls } from "./pages/Calls";
+import BrowserCall from "./pages/BrowserCall";
 import { Templates } from "./pages/Templates";
 import { Reports } from "./pages/Reports";
 import { DatasheetTemplates } from "./pages/DatasheetTemplates";
@@ -50,6 +51,14 @@ function App() {
         element={
           <Protected>
             <SessionDetail />
+          </Protected>
+        }
+      />
+      <Route
+        path="/browser-call"
+        element={
+          <Protected>
+            <BrowserCall />
           </Protected>
         }
       />
