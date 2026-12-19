@@ -15,6 +15,7 @@ demo (see settings.STT_STREAMING).
 """
 
 import asyncio
+import os
 import json
 import logging
 from typing import Awaitable, Callable, Optional
@@ -37,6 +38,9 @@ ENDPOINTING_MS = 300
 # Backstop: Deepgram emits UtteranceEnd if endpointing never fires (e.g. constant
 # background noise keeps the channel "active"), so a turn cannot hang forever.
 UTTERANCE_END_MS = 1000
+
+
+STREAM_OPEN_TIMEOUT = float(os.getenv("DEEPGRAM_OPEN_TIMEOUT", "25"))
 
 
 class DeepgramStreamingSTT:
@@ -80,7 +84,12 @@ class DeepgramStreamingSTT:
             self._ws = await websockets.connect(
                 self._url(),
                 additional_headers={"Authorization": f"Token {self.api_key}"},
-                open_timeout=8,
+                # 8s was too mean for a connection whose TLS handshake alone can take
+                # 10s. Giving up means the whole call falls back to the batch path, which
+                # costs ~3s on EVERY turn; waiting longer once costs nothing visible,
+                # because the greeting is already playing and the batch path covers the
+                # first utterance until the stream attaches.
+                open_timeout=STREAM_OPEN_TIMEOUT,
                 ping_interval=5,
                 ping_timeout=20,
                 max_size=None,

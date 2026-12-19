@@ -1,4 +1,5 @@
 import asyncio
+import os
 import base64
 import logging
 import re
@@ -159,6 +160,12 @@ CARRIER_ANNOUNCEMENTS = (
 # caps the slow turns near a second while a quick primary still wins outright and the
 # backup result is discarded. Hedging this early does mean paying for a second call on
 # most turns, which is a few paise a minute against a second of dead air.
+# A failed Deepgram handshake is usually a bad moment on the line rather than a dead
+# call, so it is retried instead of condemning every remaining turn to the batch path.
+# The gap is short because the batch path is already carrying the conversation.
+STT_STREAM_CONNECT_ATTEMPTS = int(os.getenv("STT_STREAM_CONNECT_ATTEMPTS", "3"))
+STT_STREAM_RETRY_SECONDS = float(os.getenv("STT_STREAM_RETRY_SECONDS", "2.0"))
+
 LLM_HEDGE_AFTER_SECONDS = 0.5
 LLM_TOTAL_DEADLINE_SECONDS = 4.0
 LLM_TURN_TIMEOUT_SECONDS = 7.0  # kept for the silence path
@@ -494,19 +501,41 @@ class CallHandler:
             asyncio.create_task(self._connect_stt_stream())
 
     async def _connect_stt_stream(self) -> None:
-        """Bring up live transcription in the background; fall back to batch if it fails."""
-        stream = self.stt_stream
-        if stream is None:
-            return
-        t0 = time.monotonic()
-        ok = await stream.connect(self._on_stream_transcript)
-        logger.warning(
-            "STT-STREAM [%s] connect %s in %sms",
-            self.session_id, "ok" if ok else "FAILED (batch path)",
-            int((time.monotonic() - t0) * 1000),
-        )
-        if not ok and self.stt_stream is stream:
-            self.stt_stream = None
+        """Bring up live transcription in the background; fall back to batch if it fails.
+
+        One failed handshake used to put the whole call on the batch path, which costs
+        about 3s on every turn against the stream's none - a call seen today waited
+        3209ms and 3305ms on consecutive turns for that reason. The handshake fails on a
+        bad minute, not a bad call, so it is worth asking again: the batch path keeps the
+        conversation going meanwhile, and `handle_incoming_audio` reads `connected` per
+        frame, so the stream takes over by itself the moment one attempt lands.
+        """
+        for attempt in range(1, STT_STREAM_CONNECT_ATTEMPTS + 1):
+            stream = self.stt_stream
+            if stream is None or self.call_ending or self.should_end_call:
+                return
+            t0 = time.monotonic()
+            ok = await stream.connect(self._on_stream_transcript)
+            took = int((time.monotonic() - t0) * 1000)
+            if ok:
+                logger.warning(
+                    "STT-STREAM [%s] connect ok in %sms%s",
+                    self.session_id, took,
+                    "" if attempt == 1 else f" (attempt {attempt})",
+                )
+                return
+            last = attempt == STT_STREAM_CONNECT_ATTEMPTS
+            logger.warning(
+                "STT-STREAM [%s] connect FAILED in %sms (attempt %s/%s)%s",
+                self.session_id, took, attempt, STT_STREAM_CONNECT_ATTEMPTS,
+                " - staying on the batch path" if last else ", retrying",
+            )
+            if last:
+                # Only now does the call commit to the batch path.
+                if self.stt_stream is stream:
+                    self.stt_stream = None
+                return
+            await asyncio.sleep(STT_STREAM_RETRY_SECONDS)
 
     async def detach_stream(self) -> None:
         self.ws = None
