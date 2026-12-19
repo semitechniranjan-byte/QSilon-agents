@@ -1,0 +1,33 @@
+# Frankfurt, because the person testing this is in Europe and every turn of a voice call
+# pays the round trip twice. From India the same server would add roughly 300-400ms to an
+# 880ms turn, which would make turn detection and barge-in - the whole point of the demo -
+# feel sluggish for reasons that have nothing to do with the agent.
+app = "qsilon-voice-demo"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  # A call is a WebSocket held open for minutes. A machine that stops when it looks idle
+  # drops it, and this app needs ~30s to boot, so a cold start lands inside the caller's
+  # greeting. It stays up for the day of the demo.
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "10s"
+    grace_period = "60s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  # The process measured ~160MB resident. 1GB leaves room for the audio buffers of
+  # several concurrent calls without ever touching swap.
+  memory = "1gb"
+  cpus = 1
